@@ -1,0 +1,79 @@
+# Minimal, runnable version of the shared-embedder setup.
+#
+#   docker compose up -d embedder          # model download on first run, then TEI
+#   docker compose up -d search            # tiny FastAPI search API on :8000
+#   docker compose run --rm demo python bench.py   # in-process ONNX vs TEI
+#
+# Both the embedder and the demo container are capped at 2 CPUs so the numbers
+# resemble a 2-vCPU cloud box (an AWS t3.medium) rather than the host.
+
+services:
+  # One-shot: downloads the pinned int8 model into the volume, verifies the
+  # checksums, exits. The TEI image ships curl, so nothing extra to pull.
+  embedder-init:
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.10
+    entrypoint: ["sh", "/embedder/fetch-model.sh"]
+    volumes:
+      - model:/data
+      - ./embedder:/embedder:ro
+    restart: "no"
+
+  # Hugging Face text-embeddings-inference (Rust, Apache-2.0): the ONE copy of
+  # the model that every service shares over HTTP.
+  embedder:
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.10
+    # --pooling mean is REQUIRED for e5. The folder has no sentence-transformers
+    # pooling config, and TEI would fall back to CLS pooling: a different vector
+    # that does not match anything embedded with mean pooling.
+    # --max-batch-tokens 4096 = 8 inputs x 512 tokens, the most one request can
+    # carry on the ONNX backend; it bounds the peak RAM.
+    command: ["--model-id", "/data/multilingual-e5-small-int8", "--pooling", "mean",
+              "--tokenization-workers", "1", "--max-batch-tokens", "4096", "--json-output"]
+    environment:
+      RAYON_NUM_THREADS: "2"   # match the CPU cap, or the pool sizes itself to the host
+    cpus: 2
+    ports:
+      - "127.0.0.1:8080:80"    # localhost only; in production it has no published port
+    volumes:
+      - model:/data
+    depends_on:
+      embedder-init: {condition: service_completed_successfully}
+    healthcheck:
+      # The image has bash but no python; talk HTTP over /dev/tcp.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/80; printf 'GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3; read -r line <&3; [[ $$line == *200* ]]"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  # The demo search API: embeds through the embedder, stores in a local Chroma.
+  search:
+    build: ./demo
+    command: ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      EMBEDDER_URL: http://embedder:80
+      CHROMA_PATH: /chroma
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - chroma:/chroma
+    depends_on:
+      embedder: {condition: service_healthy}
+
+  # Benchmark / scripts. Mounts the same model files read-only so the
+  # in-process path loads exactly the bytes TEI serves.
+  demo:
+    build: ./demo
+    profiles: ["tools"]
+    cpus: 2
+    environment:
+      EMBEDDER_URL: http://embedder:80
+      MODEL_DIR: /model/multilingual-e5-small-int8
+    volumes:
+      - model:/model:ro
+    depends_on:
+      embedder: {condition: service_healthy}
+
+volumes:
+  model:
+  chroma:

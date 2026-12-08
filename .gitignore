@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+chroma/
+.env
+.env.*
+*.onnx
+.idea/
+.vscode/
